@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sys
@@ -12,17 +13,19 @@ import aiohttp
 import discord
 from dotenv import load_dotenv
 
-from alerts import (ALERTS, CRITICAL, INFO, RECOVERY, WARNING, Alert, AlertEngine, fmt, lookup,
+from alerts import (ALERTS, BIRD, CRITICAL, INFO, RECOVERY, WARNING, Alert, AlertEngine, fmt, lookup,
                     node02_distance, node02_is_safe, to_float)
 from monitor import FirebaseError, FirebaseReader, check_stream
 
 log = logging.getLogger("birdnotifier")
+SUBSCRIBERS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "subscribers.json")
 
 LEVELS = {
     CRITICAL: ("วิกฤต", 0xD92D20),
     WARNING: ("เตือน", 0xF79009),
     INFO: ("ข้อมูล", 0x2E90FA),
     RECOVERY: ("กลับมาปกติ", 0x17B26A),
+    BIRD: ("พบนก", 0x7A5AF8),
 }
 
 
@@ -115,6 +118,33 @@ class NotifierBot(discord.Client):
         self.queue: Optional["asyncio.Queue[tuple[Alert, bool]]"] = None
         self.http_session: Optional[aiohttp.ClientSession] = None
         self.announced = False
+        self.subscribers = self.load_subscribers()
+
+    # Direct-message subscribers
+
+    @staticmethod
+    def load_subscribers() -> set:
+        try:
+            with open(SUBSCRIBERS_FILE, encoding="utf-8") as f:
+                return {int(x) for x in json.load(f)}
+        except FileNotFoundError:
+            return set()
+        except (ValueError, TypeError, OSError) as exc:
+            log.error("อ่าน %s ไม่ได้: %s", SUBSCRIBERS_FILE, exc)
+            return set()
+
+    def save_subscribers(self) -> None:
+        tmp = SUBSCRIBERS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(sorted(self.subscribers), f)
+        os.replace(tmp, SUBSCRIBERS_FILE)
+
+    async def dm_channel(self, user_id: int) -> Optional[discord.abc.Messageable]:
+        try:
+            user = self.get_user(user_id) or await self.fetch_user(user_id)
+            return user.dm_channel or await user.create_dm()
+        except discord.DiscordException:
+            return None
 
     @property
     def monitoring(self) -> bool:
@@ -249,6 +279,16 @@ class NotifierBot(discord.Client):
         return f"<@&{mention}>", discord.AllowedMentions(everyone=False, roles=True, users=False)
 
     async def deliver(self, alert: Alert, is_test: bool) -> None:
+        embed = self.build_embed(alert, is_test)
+        if self.subscribers:
+            for user_id in sorted(self.subscribers):
+                channel = await self.dm_channel(user_id)
+                if channel is None:
+                    log.error("เปิดข้อความส่วนตัวกับผู้ใช้ ID %s ไม่ได้ ข้าม '%s'", user_id, alert.title)
+                    continue
+                await self.send_with_retry(channel, f"ผู้ใช้ ID {user_id}", None, embed,
+                                           discord.AllowedMentions.none())
+            return
         channel_id = self.config.alert_channel_id if alert.channel == ALERTS else self.config.status_channel_id
         channel = await self.resolve_channel(channel_id)
         if channel is None:
@@ -257,14 +297,16 @@ class NotifierBot(discord.Client):
         content, allowed = (None, discord.AllowedMentions.none())
         if alert.mention and not is_test:
             content, allowed = self.mention_text()
-        embed = self.build_embed(alert, is_test)
+        await self.send_with_retry(channel, f"ห้อง ID {channel_id}", content, embed, allowed)
+
+    async def send_with_retry(self, channel, target: str, content, embed, allowed) -> None:
         for attempt in range(1, 4):
             try:
                 await channel.send(content=content, embed=embed, allowed_mentions=allowed)
-                log.info("ส่งแล้ว: %s", embed.title)
+                log.info("ส่งแล้ว (%s): %s", target, embed.title)
                 return
             except (discord.Forbidden, discord.NotFound) as exc:
-                log.error("บอทส่งข้อความในห้อง ID %s ไม่ได้ (%s)", channel_id, exc)
+                log.error("บอทส่งข้อความถึง%sไม่ได้ (%s)", target, exc)
                 return
             except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 log.warning("ส่ง '%s' ไม่สำเร็จ ครั้งที่ %d: %s", embed.title, attempt, exc)
@@ -283,6 +325,23 @@ class NotifierBot(discord.Client):
             await message.channel.send(embed=self.status_embed())
         elif command == "!testalert":
             await self.send_test(message)
+        elif command == "!subscribe":
+            self.subscribers.add(message.author.id)
+            self.save_subscribers()
+            log.info("ผู้ใช้ ID %s สมัครรับแจ้งเตือนทางข้อความส่วนตัว", message.author.id)
+            try:
+                await message.author.send("สมัครรับแจ้งเตือนแล้ว ต่อจากนี้การแจ้งเตือนทั้งหมดจะส่งมาที่ข้อความส่วนตัว "
+                                          "แทนห้องในเซิร์ฟเวอร์ พิมพ์ `!unsubscribe` เพื่อยกเลิก")
+            except discord.Forbidden:
+                await message.channel.send("บอทส่งข้อความส่วนตัวถึงคุณไม่ได้ เปิด Allow direct messages "
+                                           "จากสมาชิกเซิร์ฟเวอร์ใน Privacy Settings แล้วลองใหม่")
+        elif command == "!unsubscribe":
+            self.subscribers.discard(message.author.id)
+            self.save_subscribers()
+            log.info("ผู้ใช้ ID %s ยกเลิกรับแจ้งเตือนทางข้อความส่วนตัว", message.author.id)
+            where = "ยังมีผู้รับคนอื่นทางข้อความส่วนตัวอยู่" if self.subscribers else \
+                f"การแจ้งเตือนจะกลับไปส่งที่ <#{self.config.alert_channel_id}>"
+            await message.channel.send(f"ยกเลิกแล้ว {where}", allowed_mentions=discord.AllowedMentions.none())
 
     def status_embed(self) -> discord.Embed:
         if not self.monitoring:
@@ -314,7 +373,11 @@ class NotifierBot(discord.Client):
         ) if node02 else "ไม่มีข้อมูล")
         mode = {"day": "กลางวัน", "night": "กลางคืน"}.get(engine.daylight, "ยังไม่ทราบ")
         embed.add_field(name="ช่วงเวลา", value=mode, inline=True)
+        embed.add_field(name="นก", value="กำลังพบนก" if engine.bird.active else "ไม่พบ", inline=True)
         embed.add_field(name="ภาพสด", value=engine.stream_url or "ไม่มีลิงก์", inline=True)
+        embed.add_field(name="ส่งแจ้งเตือนไปที่", inline=False,
+                        value=f"ข้อความส่วนตัว {len(self.subscribers)} คน" if self.subscribers
+                        else f"<#{self.config.alert_channel_id}>")
         embed.set_footer(text=f"อ่าน Firebase ล่าสุด {int(time.time() - engine.last_success)} วินาทีที่แล้ว")
         return embed
 
@@ -326,7 +389,9 @@ class NotifierBot(discord.Client):
                       "ข้อความนี้ใช้ตรวจว่าบอทส่งเข้าห้องแจ้งเตือนได้ ไม่ใช่เหตุการณ์จริง", ALERTS,
                       {"ขอโดย": message.author.display_name})
         self.queue.put_nowait((alert, True))
-        await message.channel.send(f"ส่งข้อความทดสอบไปที่ <#{self.config.alert_channel_id}> แล้ว",
+        where = (f"ข้อความส่วนตัวของผู้สมัคร {len(self.subscribers)} คน" if self.subscribers
+                 else f"<#{self.config.alert_channel_id}>")
+        await message.channel.send(f"ส่งข้อความทดสอบไปที่ {where} แล้ว",
                                    allowed_mentions=discord.AllowedMentions.none())
 
 

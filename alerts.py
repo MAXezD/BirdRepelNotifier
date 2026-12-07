@@ -7,6 +7,7 @@ CRITICAL = "critical"
 WARNING = "warning"
 INFO = "info"
 RECOVERY = "recovery"
+BIRD = "bird"
 
 # Channels
 ALERTS = "alerts"
@@ -30,6 +31,10 @@ class Settings:
     proximity_cm: float = 30.0
     proximity_clear_seconds: float = 10.0
     proximity_repeat_seconds: float = 300.0
+
+    # Bird detection
+    no_bird_reasons: tuple = ("NO_BIRD",)
+    bird_clear_seconds: float = 30.0
 
     # Temperature
     temp_c: float = 45.0
@@ -133,6 +138,9 @@ class AlertEngine:
         s = self.s
         self.proximity = Latch(s.proximity_repeat_seconds, s.proximity_clear_seconds)
         self.temperature = Latch(s.temp_repeat_seconds, s.temp_clear_seconds)
+        self.bird = Latch(None, s.bird_clear_seconds)
+        self.bird_since = 0.0
+        self.bird_laser_fired = False
         self.node01_stale = Latch(None, 0)
         self.node02_stale = Latch(None, 0)
         self.firebase_down = Latch(None, 0)
@@ -182,6 +190,7 @@ class AlertEngine:
         self.last_success = now
 
         alerts += self._check_proximity(now, node02)
+        alerts += self._check_bird(now, node02)
         alerts += self._check_temperature(now, node01)
         alerts += self._check_daylight(now, node01)
         alerts += self._check_stream_url(birdml)
@@ -226,6 +235,37 @@ class AlertEngine:
             return [Alert("proximity", RECOVERY, "ไม่มีวัตถุใกล้เครื่องแล้ว",
                           f"ระยะกลับมาไม่ต่ำกว่า {fmt(limit)} ซม. ต่อเนื่อง "
                           f"{int(self.s.proximity_clear_seconds)} วินาที", ALERTS, fields)]
+        return []
+
+    def _check_bird(self, now: float, node02: Optional[dict]) -> List[Alert]:
+        reason = lookup(node02, "decision/reason")
+        reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+        detected = None if reason is None else reason.upper() not in self.s.no_bird_reasons
+        if self.bird.active and lookup(node02, "turret/laser_on") is True:
+            self.bird_laser_fired = True
+        result = self.bird.update(now, detected, None if detected is None else not detected)
+        if result == "fire":
+            self.bird_since = now
+            self.bird_laser_fired = lookup(node02, "turret/laser_on") is True
+            fields = {"เหตุผล": reason}
+            for name, path in (("สถานะความปลอดภัย", "decision/safety_status"),
+                               ("should_work", "decision/should_work"),
+                               ("ป้อมเลเซอร์", "turret/state")):
+                value = lookup(node02, path)
+                if value is not None:
+                    fields[name] = str(value).lower() if isinstance(value, bool) else str(value)
+            fields["เลเซอร์"] = "เปิด" if self.bird_laser_fired else "ปิด"
+            if self.stream_url:
+                fields["ดูภาพสด"] = self.stream_url
+            return [Alert("bird", BIRD, "ตรวจพบนก",
+                          "ระบบตรวจพบนกในพื้นที่ จะยิงเลเซอร์เมื่อผ่านเงื่อนไขความปลอดภัย",
+                          ALERTS, fields)]
+        if result == "recover":
+            duration = int(now - self.bird_since - self.s.bird_clear_seconds)
+            return [Alert("bird", RECOVERY, "นกออกจากพื้นที่แล้ว",
+                          f"ไม่พบนกต่อเนื่อง {int(self.s.bird_clear_seconds)} วินาที", ALERTS,
+                          {"พบนกนาน": f"ประมาณ {max(duration, 0)} วินาที",
+                           "ยิงเลเซอร์": "ใช่" if self.bird_laser_fired else "ไม่"})]
         return []
 
     def _check_temperature(self, now: float, node01: Optional[dict]) -> List[Alert]:

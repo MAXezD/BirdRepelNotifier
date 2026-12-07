@@ -1,6 +1,6 @@
 # BirdRepelNotifier
 
-BirdRepelNotifier is the Discord notification service for the Smart Bird Repellent System. It reads the system's live state from Firebase Realtime Database and posts an alert to Discord when a safety condition is violated, when the live stream is unavailable, or when the system's operating mode changes. Every critical alert is followed by a recovery message once the condition has cleared.
+BirdRepelNotifier is the Discord notification service for the Smart Bird Repellent System. It reads the system's live state from Firebase Realtime Database and posts an alert to Discord when a bird is detected, when a safety condition is violated, when the live stream is unavailable, or when the system's operating mode changes. Every critical alert is followed by a recovery message once the condition has cleared.
 
 ## Contents
 
@@ -95,8 +95,10 @@ Send the following commands in any channel the bot can read:
 | Command | Expected result |
 |---|---|
 | `!ping` | The bot replies `Pong!`. |
-| `!status` | The bot replies with the latest sensor values, the operating mode, the live-stream URL and any alerts that are still active. |
-| `!testalert` | The bot posts a sample critical alert, marked `[ทดสอบ]`, to the alert channel. Use this to confirm that the channel ID and permissions are correct. |
+| `!status` | The bot replies with the latest sensor values, the operating mode, whether a bird is present, the live-stream URL, where alerts are sent and any alerts that are still active. |
+| `!testalert` | The bot posts a sample critical alert, marked `[ทดสอบ]`, to the alert channel, or to subscribers' DMs after `!subscribe`. Use this to confirm that the channel ID and permissions are correct. |
+| `!subscribe` | Alerts go to your direct messages instead of the channels. Works in a server channel or in a DM with the bot. Several people can subscribe; while anyone is subscribed, nothing is posted to the channels. |
+| `!unsubscribe` | Stops your DM alerts. When no one is subscribed, alerts go back to the channels. |
 
 ## 6. Alert Reference
 
@@ -104,6 +106,7 @@ Thresholds follow Table 4 (safety conditions) of the project report.
 
 | Alert | Trigger | Level | Channel | Repeats | Recovery message |
 |---|---|---|---|---|---|
+| Bird detected | `Node_02/decision/reason` is anything other than `NO_BIRD` | Bird | Alert | No | "Bird left" when `reason` has been `NO_BIRD` for 30 seconds, with the duration and whether the laser fired |
 | Object too close | `Node_02/sensors/distance_cm` below 30 cm (negative values are treated as no reading) | Critical | Alert | Every 5 minutes while active | When the distance has been 30 cm or more for 10 seconds |
 | High temperature | `Node_01/temp` at or above 45 °C | Critical | Alert | Every 10 minutes while active | When the temperature has stayed below 43 °C for 60 seconds |
 | Node_01 offline | `Node_01/ts` older than 15 seconds (requires firmware change, see section 7) | Critical | Alert | No | When a new heartbeat arrives |
@@ -117,6 +120,8 @@ Thresholds follow Table 4 (safety conditions) of the project report.
 
 Notes on behaviour:
 
+- The Channel column applies when no one has used `!subscribe`. Once anyone has, every alert goes to the subscribers' DMs instead and nothing is posted to the channels.
+- A bird alert does not repeat while the bird stays, and a gap shorter than 30 seconds does not count as a new bird. `reason` values that mean "no bird" are listed in `no_bird_reasons` in `alerts.py`.
 - Alerts are sent only when a condition changes state, not on every reading. Only the first message of a critical alert mentions the configured role.
 - The values present when the bot starts are taken as the baseline. A stream URL or operating mode found at start-up does not produce a message; an unsafe condition found at start-up does.
 - A missing or non-numeric value is treated as "no data": it neither raises nor clears an alert.
@@ -150,6 +155,8 @@ The bot reads two paths:
 | `Node_01/ldr_percent` | Daytime and night-time |
 | `Node_02/sensors/distance_cm` | Object too close |
 | `Node_02/decision/is_safe` | Shown in the object alert |
+| `Node_02/decision/reason` | Bird detected (`NO_BIRD` means no bird) |
+| `Node_02/turret/laser_on` | Shown in the bird-left message |
 | `Node_02/uptime_sec` | Node_02 offline and gateway restarted |
 | `birdml/streamUrl` | Stream URL changed and stream unavailable |
 
@@ -173,6 +180,7 @@ Until Node_01 writes `ts`, the bot skips its offline check. If Node_02 writes `t
 | `tests/test_alerts.py` | Unit tests for every alert rule |
 | `requirements.txt` | Python dependencies |
 | `.env.example` | Template for the `.env` configuration file |
+| `subscribers.json` | Created by `!subscribe`: user IDs that receive alerts by DM. Not committed. |
 
 To change a threshold, edit the `Settings` class in `alerts.py` and run the tests.
 
@@ -198,6 +206,9 @@ The token in `.env` is wrong or has been reset. Copy a new token from the Develo
 
 **The bot is online but posts nothing**
 Check the log for a line starting with `เข้าห้อง` or `บอทส่งข้อความในห้อง`. Confirm the channel ID and that the bot has the **View Channels**, **Send Messages** and **Embed Links** permissions in that channel. Then run `!testalert`.
+
+**`!subscribe` replies that the bot cannot send you a DM**
+In Discord, open the server's **Privacy Settings** and allow direct messages from server members, then run `!subscribe` again. The bot must share a server with you.
 
 **`!ping` gets no reply**
 Enable **Message Content Intent** in the Developer Portal and restart the bot.
